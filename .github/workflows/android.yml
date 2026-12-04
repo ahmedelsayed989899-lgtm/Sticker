@@ -1,0 +1,165 @@
+
+name: Build SoundSticker APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        run: |
+          npm install
+          npm install --no-save typescript
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build web application
+        run: npm run build
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Configure Android project
+        run: |
+          if [ -f scripts/post-add-android.sh ]; then
+            chmod +x scripts/post-add-android.sh
+            bash scripts/post-add-android.sh
+          fi
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Fix Android Manifest conflicts
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("android/app/src/main/AndroidManifest.xml")
+
+          if not path.exists():
+              raise SystemExit("AndroidManifest.xml not found")
+
+          content = path.read_text()
+
+          if "xmlns:tools=" not in content:
+              content = re.sub(
+                  r"<manifest\b",
+                  '<manifest xmlns:tools="http://schemas.android.com/tools"',
+                  content,
+                  count=1
+              )
+
+          provider_pattern = re.compile(
+              r'<provider\b'
+              r'(?=[^>]*android:name=["\']'
+              r'androidx\.core\.content\.FileProvider["\'])'
+              r'[^>]*>'
+          )
+
+          def patch_provider(match):
+              tag = match.group(0)
+
+              if "tools:replace=" not in tag:
+                  tag = tag[:-1] + \
+                      ' tools:replace="android:authorities">'
+              elif "android:authorities" not in tag:
+                  tag = tag.replace(
+                      'tools:replace="',
+                      'tools:replace="android:authorities,',
+                      1
+                  )
+
+              return tag
+
+          content, provider_count = provider_pattern.subn(
+              patch_provider, content, count=1
+          )
+
+          metadata_pattern = re.compile(
+              r'<meta-data\b'
+              r'(?=[^>]*android:name=["\']'
+              r'android\.support\.FILE_PROVIDER_PATHS["\'])'
+              r'[^>]*>'
+          )
+
+          def patch_metadata(match):
+              tag = match.group(0)
+
+              if "tools:replace=" not in tag:
+                  tag = tag[:-1] + \
+                      ' tools:replace="android:resource">'
+              elif "android:resource" not in tag:
+                  tag = tag.replace(
+                      'tools:replace="',
+                      'tools:replace="android:resource,',
+                      1
+                  )
+
+              return tag
+
+          content, metadata_count = metadata_pattern.subn(
+              patch_metadata, content, count=1
+          )
+
+          if provider_count == 0:
+              print("Warning: FileProvider not found in app manifest.")
+
+          if metadata_count == 0:
+              print("Warning: FileProvider metadata not found in app manifest.")
+
+          path.write_text(content)
+
+          print("Manifest patch completed.")
+          print("Provider entries patched:", provider_count)
+          print("Metadata entries patched:", metadata_count)
+          PY
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundSticker-debug-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundSticker-build-diagnostics
+          path: |
+            android/app/build/outputs/logs/
+            android/app/build/intermediates/merged_manifests/
+          if-no-files-found: warn
